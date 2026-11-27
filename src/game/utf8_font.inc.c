@@ -434,7 +434,7 @@ fontChar sCharListSM64DS[UTF8_COUNT] = {
     },
     [UTF8_RIGHT] = {
         .utf8code = 0x2192, /*→*/
-        .xUv = 422,
+        .xUv = 423,
         .size = 4,
         .tex = sm64DS_latin_i4,
     },
@@ -564,9 +564,15 @@ fontChar sCharListPinball[] = {
         .size = 12
     },
     {
-        .utf8code = 0x2605, /*★*/
-        .xUv = 84,
+        .utf8code = '|',
+        .xUv = 17,
         .size = 16,
-        .tex = pinball_2_rgba16,
+        .tex = pinball_3_rgba16,
+    },
+    {
+        .utf8code = 0x2605, /*★*/
+        .xUv = 0,
+        .size = 16,
+        .tex = pinball_3_rgba16,
     },
 };

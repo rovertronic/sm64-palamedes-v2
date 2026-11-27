@@ -850,18 +850,38 @@ void find_surface_on_ray_cell(s32 cellX, s32 cellZ, Vec3f orig, Vec3f normalized
         if ((normalized_dir[1] > -NEAR_ONE) && (flags & RAYCAST_FIND_CEIL)) {
             find_surface_on_ray_list( gStaticSurfacePartition[cellZ][cellX][SPATIAL_PARTITION_CEILS ], orig, normalized_dir, dir_length, hit_surface, hit_pos, max_length);
             find_surface_on_ray_list(gDynamicSurfacePartition[cellZ][cellX][SPATIAL_PARTITION_CEILS ], orig, normalized_dir, dir_length, hit_surface, hit_pos, max_length);
+            u32 streamed = 0;
+            struct SurfaceNode *list;
+            while ((list = streamed_collision_next_cell(&streamed, cellX, cellZ, SPATIAL_PARTITION_CEILS)) != NULL) {
+                find_surface_on_ray_list(list, orig, normalized_dir, dir_length, hit_surface, hit_pos, max_length);
+            }
         }
         if ((normalized_dir[1] <  NEAR_ONE) && (flags & RAYCAST_FIND_FLOOR)) {
             find_surface_on_ray_list( gStaticSurfacePartition[cellZ][cellX][SPATIAL_PARTITION_FLOORS], orig, normalized_dir, dir_length, hit_surface, hit_pos, max_length);
             find_surface_on_ray_list(gDynamicSurfacePartition[cellZ][cellX][SPATIAL_PARTITION_FLOORS], orig, normalized_dir, dir_length, hit_surface, hit_pos, max_length);
+            u32 streamed = 0;
+            struct SurfaceNode *list;
+            while ((list = streamed_collision_next_cell(&streamed, cellX, cellZ, SPATIAL_PARTITION_FLOORS)) != NULL) {
+                find_surface_on_ray_list(list, orig, normalized_dir, dir_length, hit_surface, hit_pos, max_length);
+            }
         }
         if (flags & RAYCAST_FIND_WALL) {
             find_surface_on_ray_list( gStaticSurfacePartition[cellZ][cellX][SPATIAL_PARTITION_WALLS ], orig, normalized_dir, dir_length, hit_surface, hit_pos, max_length);
             find_surface_on_ray_list(gDynamicSurfacePartition[cellZ][cellX][SPATIAL_PARTITION_WALLS ], orig, normalized_dir, dir_length, hit_surface, hit_pos, max_length);
+            u32 streamed = 0;
+            struct SurfaceNode *list;
+            while ((list = streamed_collision_next_cell(&streamed, cellX, cellZ, SPATIAL_PARTITION_WALLS)) != NULL) {
+                find_surface_on_ray_list(list, orig, normalized_dir, dir_length, hit_surface, hit_pos, max_length);
+            }
         }
         if (flags & RAYCAST_FIND_WATER) {
             find_surface_on_ray_list( gStaticSurfacePartition[cellZ][cellX][SPATIAL_PARTITION_WATER ], orig, normalized_dir, dir_length, hit_surface, hit_pos, max_length);
             find_surface_on_ray_list(gDynamicSurfacePartition[cellZ][cellX][SPATIAL_PARTITION_WATER ], orig, normalized_dir, dir_length, hit_surface, hit_pos, max_length);
+            u32 streamed = 0;
+            struct SurfaceNode *list;
+            while ((list = streamed_collision_next_cell(&streamed, cellX, cellZ, SPATIAL_PARTITION_WATER)) != NULL) {
+                find_surface_on_ray_list(list, orig, normalized_dir, dir_length, hit_surface, hit_pos, max_length);
+            }
         }
     }
 }
@@ -1262,4 +1282,13 @@ void quat_align_with_floor_fancy(Quat dest, Vec3f pos, s16 yaw) {
 
     Vec3f up = {0.f,1.f,0.f};
     quat_fromto(dest,yColumn,up);
+}
+
+void surface_normal_to_vec3f(Vec3f dst, const struct Surface *surf) {
+    Vec3f v1, v2, v3;
+    vec3_copy(v1, surf->vertex1);
+    vec3_copy(v2, surf->vertex2);
+    vec3_copy(v3, surf->vertex3);
+    find_vector_perpendicular_to_plane(dst, v1, v2, v3);
+    vec3f_normalize(dst);
 }

@@ -15,6 +15,10 @@
 #include "surface_load.h"
 #include "game/puppyprint.h"
 #include "game/debug.h"
+#include "game/camera.h"
+#include "game/dma_model_streaming.h"
+#include "game/level_update.h"
+#include "game/main.h"
 #include <PR/os_internal_reg.h>
 
 #include "config.h"
@@ -93,7 +97,8 @@ static struct Surface *alloc_surface(u32 dynamic) {
  * @param cellZ The Z position of the cell in which the surface resides
  * @param surface The surface to add
  */
-static void add_surface_to_cell(s32 dynamic, s32 cellX, s32 cellZ, struct Surface *surface) {
+static void link_surface_to_cell(struct SurfaceNode *newNode, s32 dynamic,
+                                s32 cellX, s32 cellZ, struct Surface *surface, f32 normalY) {
     struct SurfaceNode **list;
     s32 priority;
     s32 sortDir = 1; // highest to lowest, then insertion order (water and floors)
@@ -101,9 +106,9 @@ static void add_surface_to_cell(s32 dynamic, s32 cellX, s32 cellZ, struct Surfac
 
     if (SURFACE_IS_NEW_WATER(surface->type)) {
         listIndex = SPATIAL_PARTITION_WATER;
-    } else if (surface->normal.y > NORMAL_FLOOR_THRESHOLD) {
+    } else if (normalY > NORMAL_FLOOR_THRESHOLD) {
         listIndex = SPATIAL_PARTITION_FLOORS;
-    } else if (surface->normal.y < NORMAL_CEIL_THRESHOLD) {
+    } else if (normalY < NORMAL_CEIL_THRESHOLD) {
         listIndex = SPATIAL_PARTITION_CEILS;
         sortDir = -1; // lowest to highest, then insertion order
     } else {
@@ -113,8 +118,8 @@ static void add_surface_to_cell(s32 dynamic, s32 cellX, s32 cellZ, struct Surfac
 
     s32 surfacePriority = surface->upperY * sortDir;
 
-    struct SurfaceNode *newNode = alloc_surface_node(dynamic);
     newNode->surface = surface;
+    newNode->next = NULL;
 
     if (dynamic) {
         list = &gDynamicSurfacePartition[cellZ][cellX][listIndex];
@@ -160,6 +165,10 @@ static void add_surface_to_cell(s32 dynamic, s32 cellX, s32 cellZ, struct Surfac
 
     newNode->next = curNode->next;
     curNode->next = newNode;
+}
+
+static void add_surface_to_cell(s32 dynamic, s32 cellX, s32 cellZ, struct Surface *surface, f32 normalY) {
+    link_surface_to_cell(alloc_surface_node(dynamic), dynamic, cellX, cellZ, surface, normalY);
 }
 
 /**
@@ -210,6 +219,7 @@ static s32 upper_cell_index(s32 coord) {
 static void add_surface(struct Surface *surface, s32 dynamic) {
     s32 cellZ, cellX;
     s32 minX, maxX, minZ, maxZ;
+    f32 normalY = get_surface_normal(surface).y;
 
     min_max_3i(surface->vertex1[0], surface->vertex2[0], surface->vertex3[0], &minX, &maxX);
     min_max_3i(surface->vertex1[2], surface->vertex2[2], surface->vertex3[2], &minZ, &maxZ);
@@ -221,7 +231,7 @@ static void add_surface(struct Surface *surface, s32 dynamic) {
 
     for (cellZ = minCellZ; cellZ <= maxCellZ; cellZ++) {
         for (cellX = minCellX; cellX <= maxCellX; cellX++) {
-            add_surface_to_cell(dynamic, cellX, cellZ, surface);
+            add_surface_to_cell(dynamic, cellX, cellZ, surface, normalY);
         }
     }
 }
@@ -233,8 +243,7 @@ static void add_surface(struct Surface *surface, s32 dynamic) {
  * @param dynamic If the surface belongs to an object or not
  */
 static struct Surface *read_surface_data(TerrainData *vertexData, TerrainData **vertexIndices, u32 dynamic) {
-    Vec3t v[3];
-    Vec3f n;
+    Vec3f v[3];
     Vec3t offset;
     s16 min, max;
 
@@ -244,28 +253,20 @@ static struct Surface *read_surface_data(TerrainData *vertexData, TerrainData **
     vec3s_copy(v[1], (vertexData + offset[1]));
     vec3s_copy(v[2], (vertexData + offset[2]));
 
-    find_vector_perpendicular_to_plane(n, v[0], v[1], v[2]);
-
-    f32 mag = (sqr(n[0]) + sqr(n[1]) + sqr(n[2]));
-    // This will never need to be run for custom levels because Fast64 does this step before exporting.
-    // assert(mag >= NEAR_ZERO, "Denorm tri was found.");
 #ifdef ENABLE_VANILLA_LEVEL_SPECIFIC_CHECKS
-    if (mag < NEAR_ZERO) {
+    // Fast64 removes degenerate triangles from custom levels during export.
+    Vec3f n;
+    find_vector_perpendicular_to_plane(n, v[0], v[1], v[2]);
+    if (vec3_sumsq(n) < NEAR_ZERO) {
         return NULL;
     }
 #endif
-    mag = 1.0f / sqrtf(mag);
-    vec3_scale(n, mag);
 
     struct Surface *surface = alloc_surface(dynamic);
 
     vec3s_copy(surface->vertex1, v[0]);
     vec3s_copy(surface->vertex2, v[1]);
     vec3s_copy(surface->vertex3, v[2]);
-
-    surface->normal.x = n[0];
-    surface->normal.y = n[1];
-    surface->normal.z = n[2];
 
     min_max_3s(v[0][1], v[1][1], v[2][1], &min, &max);
     surface->lowerY = (min - SURFACE_VERTICAL_BUFFER);
@@ -322,10 +323,418 @@ static s32 surf_has_no_cam_collision(s32 surfaceType) {
     return flags;
 }
 
-/**
- * Load in the surfaces for a given surface type. This includes setting the flags,
- * exertion, and room.
- */
+/* A model owns its persistent surfaces and nodes in one worker allocation. */
+struct StreamedCollision {
+    struct StreamedCollisionInfo info;
+    struct Surface *surfaces;
+    struct SurfaceNode *nodes;
+    SpatialPartitionCell *cells;
+    s32 activeSlot;
+};
+
+static struct StreamedCollision *volatile sStreamedCollisions[DMA_MODEL_COUNT];
+static struct StreamedCollision *sRenderedStreamedCollisions[DMA_MODEL_COUNT];
+static volatile OSId sStreamedRenderThread = -1;
+
+static void streamed_surface_cells(const struct Surface *surface,
+                                  s32 *minX, s32 *maxX, s32 *minZ, s32 *maxZ) {
+    s32 low, high;
+    min_max_3i(surface->vertex1[0], surface->vertex2[0], surface->vertex3[0], &low, &high);
+    *minX = lower_cell_index(low);
+    *maxX = upper_cell_index(high);
+    min_max_3i(surface->vertex1[2], surface->vertex2[2], surface->vertex3[2], &low, &high);
+    *minZ = lower_cell_index(low);
+    *maxZ = upper_cell_index(high);
+}
+
+/* Parse directly from the export, with no fixed-size vertex scratch buffer.
+ * Every count and triangle index is checked before reading it. Objects and
+ * environmental boxes have a different lifecycle and are intentionally rejected. */
+static s32 streamed_collision_parse(const Collision *data, const Collision *end,
+    const Vec3f offset, struct Surface *surfaces, u32 capacity, struct StreamedCollisionInfo *info) {
+    const Collision *vertices = NULL;
+    s32 vertexCount = 0;
+    u32 surfaceCount = 0, nodeCount = 0;
+    s32 chunkMinX = NUM_CELLS, chunkMaxX = -1;
+    s32 chunkMinZ = NUM_CELLS, chunkMaxZ = -1;
+
+    while (data < end) {
+        u32 command = (u32) *data++;
+        s32 count, stride, i, j;
+        if (sizeof(Collision) == sizeof(s16)) {
+            command &= 0xFFFF; /* Preserve packed materials in signed exports. */
+        }
+        if (command == TERRAIN_LOAD_END) {
+            if (vertices == NULL) {
+                return FALSE;
+            }
+            info->surfaces = surfaceCount;
+            info->nodes = nodeCount;
+            info->minCellX = chunkMinX;
+            info->maxCellX = chunkMaxX;
+            info->minCellZ = chunkMinZ;
+            info->maxCellZ = chunkMaxZ;
+            u32 cells = surfaceCount == 0 ? 0
+                : (chunkMaxX - chunkMinX + 1) * (chunkMaxZ - chunkMinZ + 1);
+            u64 bytes = ALIGN16((u64) ALIGN16(sizeof(struct StreamedCollision))
+                + ALIGN16((u64) surfaceCount * sizeof(struct Surface))
+                + ALIGN16((u64) nodeCount * sizeof(struct SurfaceNode))
+                + (u64) cells * sizeof(SpatialPartitionCell));
+            if (bytes > 0xFFFFFFFFULL) {
+                return FALSE;
+            }
+            info->bytes = (u32) bytes;
+            return TRUE;
+        }
+        if (command == TERRAIN_LOAD_CONTINUE) {
+            continue;
+        }
+        if (command == TERRAIN_LOAD_VERTICES) {
+            if (data == end) {
+                return FALSE;
+            }
+            vertexCount = *data++;
+            if (vertexCount < 0 || vertexCount > (end - data) / 3) {
+                return FALSE;
+            }
+            vertices = data;
+            data += 3 * vertexCount;
+            continue;
+        }
+        if (!(TERRAIN_LOAD_IS_SURFACE_TYPE_LOW(command)
+              || TERRAIN_LOAD_IS_SURFACE_TYPE_HIGH(command)) || vertices == NULL || data == end) {
+            return FALSE;
+        }
+        count = *data++;
+#ifdef ALL_SURFACES_HAVE_FORCE
+        stride = 4;
+#else
+        stride = 3 + surface_has_force(command & SURFACE_MASK_TYPE);
+#endif
+        if (count < 0 || count > (end - data) / stride) {
+            return FALSE;
+        }
+        for (i = 0; i < count; i++, data += stride) {
+            struct Surface surface = { 0 };
+            Vec3f v[3], normal;
+            s32 minX, maxX, minZ, maxZ;
+            s16 low, high;
+            for (j = 0; j < 3; j++) {
+                s32 index = data[j];
+                if (index < 0 || index >= vertexCount) {
+                    return FALSE;
+                }
+                vec3s_copy(v[j], vertices + 3 * index);
+                vec3_add(v[j], offset);
+                /* Prevent translated vertices wrapping in the stored format. */
+                if (sizeof(Collision) == sizeof(s16)
+                    && (v[j][0] < S16_MIN || v[j][0] > S16_MAX
+                        || v[j][1] < S16_MIN || v[j][1] > S16_MAX
+                        || v[j][2] < S16_MIN || v[j][2] > S16_MAX)) {
+                    return FALSE;
+                }
+            }
+            find_vector_perpendicular_to_plane(normal, v[0], v[1], v[2]);
+            if (vec3_sumsq(normal) < NEAR_ZERO) {
+                continue;
+            }
+            vec3s_copy(surface.vertex1, v[0]);
+            vec3s_copy(surface.vertex2, v[1]);
+            vec3s_copy(surface.vertex3, v[2]);
+            min_max_3s(v[0][1], v[1][1], v[2][1], &low, &high);
+            surface.lowerY = MAX(low - SURFACE_VERTICAL_BUFFER, S16_MIN);
+            surface.upperY = MIN(high + SURFACE_VERTICAL_BUFFER, S16_MAX);
+            surface.type = command & SURFACE_MASK_TYPE;
+            surface.material = command >> 12;
+            surface.flags = surf_has_no_cam_collision(surface.type);
+            streamed_surface_cells(&surface, &minX, &maxX, &minZ, &maxZ);
+            if (minX > maxX || minZ > maxZ) {
+                continue;
+            }
+            if (surfaces != NULL) {
+                if (surfaceCount >= capacity) {
+                    return FALSE;
+                }
+                surfaces[surfaceCount] = surface;
+            }
+            surfaceCount++;
+            u32 nodesForSurface = (maxX - minX + 1) * (maxZ - minZ + 1);
+            if (nodeCount > 0xFFFFFFFFU - nodesForSurface) {
+                return FALSE;
+            }
+            nodeCount += nodesForSurface;
+            chunkMinX = MIN(chunkMinX, minX);
+            chunkMaxX = MAX(chunkMaxX, maxX);
+            chunkMinZ = MIN(chunkMinZ, minZ);
+            chunkMaxZ = MAX(chunkMaxZ, maxZ);
+        }
+    }
+    return FALSE; /* Truncated input, including a missing COL_END(). */
+}
+
+s32 streamed_collision_measure(const Collision *data, const Collision *end,
+                               const Vec3f offset, struct StreamedCollisionInfo *info) {
+    return data != NULL && data < end
+        && streamed_collision_parse(data, end, offset, NULL, 0, info);
+}
+
+/* Stable bottom-up mergesort: O(n log n), no recursion or temporary pool.
+ * Restore export order first because nodes are initially prepended to cells. */
+static struct SurfaceNode *streamed_sort_nodes(struct SurfaceNode *head, s32 sortDir) {
+    struct SurfaceNode *reversed = NULL;
+    u32 width = 1;
+    while (head != NULL) {
+        struct SurfaceNode *next = head->next;
+        head->next = reversed;
+        reversed = head;
+        head = next;
+    }
+    head = reversed;
+    if (sortDir == 0) {
+        return head;
+    }
+    while (TRUE) {
+        struct SurfaceNode *left = head, *tail = NULL;
+        u32 merges = 0;
+        head = NULL;
+        while (left != NULL) {
+            struct SurfaceNode *right = left;
+            u32 leftCount = 0, rightCount = width, i;
+            merges++;
+            for (i = 0; i < width && right != NULL; i++) {
+                leftCount++;
+                right = right->next;
+            }
+            while (leftCount != 0 || (rightCount != 0 && right != NULL)) {
+                struct SurfaceNode *node;
+                if (leftCount != 0 && (rightCount == 0 || right == NULL
+                    || left->surface->upperY * sortDir >= right->surface->upperY * sortDir)) {
+                    node = left;
+                    left = left->next;
+                    leftCount--;
+                } else {
+                    node = right;
+                    right = right->next;
+                    rightCount--;
+                }
+                if (tail == NULL) {
+                    head = node;
+                } else {
+                    tail->next = node;
+                }
+                tail = node;
+            }
+            left = right;
+        }
+        if (tail != NULL) {
+            tail->next = NULL;
+        }
+        if (merges <= 1) {
+            return head;
+        }
+        width *= 2;
+    }
+}
+
+struct StreamedCollision *streamed_collision_build(void *memory,
+    const struct StreamedCollisionInfo *info, const Collision *data, const Collision *end,
+    const Vec3f offset) {
+    struct StreamedCollision *collision = memory;
+    struct StreamedCollisionInfo actual;
+    struct SurfaceNode *node;
+    u32 i, cellCount;
+    s32 width = info->maxCellX - info->minCellX + 1;
+    collision->surfaces = (struct Surface *) ((u8 *) memory + ALIGN16(sizeof(*collision)));
+    collision->nodes = (struct SurfaceNode *) ((u8 *) collision->surfaces
+                                             + ALIGN16(info->surfaces * sizeof(struct Surface)));
+    collision->cells = (SpatialPartitionCell *) ((u8 *) collision->nodes
+                                                + ALIGN16(info->nodes * sizeof(struct SurfaceNode)));
+    if (!streamed_collision_parse(data, end, offset, collision->surfaces, info->surfaces, &actual)
+        || actual.surfaces != info->surfaces || actual.nodes != info->nodes
+        || actual.bytes != info->bytes || actual.minCellX != info->minCellX
+        || actual.maxCellX != info->maxCellX || actual.minCellZ != info->minCellZ
+        || actual.maxCellZ != info->maxCellZ) {
+        return NULL;
+    }
+    collision->info = actual;
+    collision->activeSlot = -1;
+    cellCount = info->surfaces == 0 ? 0 : width * (info->maxCellZ - info->minCellZ + 1);
+    bzero(collision->cells, cellCount * sizeof(SpatialPartitionCell));
+    node = collision->nodes;
+    for (i = 0; i < info->surfaces; i++) {
+        struct Surface *surface = &collision->surfaces[i];
+        s32 minX, maxX, minZ, maxZ, x, z, partition;
+        f32 normalY = get_surface_normal(surface).y;
+        if (SURFACE_IS_NEW_WATER(surface->type)) {
+            partition = SPATIAL_PARTITION_WATER;
+        } else if (normalY > NORMAL_FLOOR_THRESHOLD) {
+            partition = SPATIAL_PARTITION_FLOORS;
+        } else if (normalY < NORMAL_CEIL_THRESHOLD) {
+            partition = SPATIAL_PARTITION_CEILS;
+        } else {
+            partition = SPATIAL_PARTITION_WALLS;
+        }
+        streamed_surface_cells(surface, &minX, &maxX, &minZ, &maxZ);
+        for (z = minZ; z <= maxZ; z++) {
+            for (x = minX; x <= maxX; x++) {
+                struct SurfaceNode **head = &collision->cells[
+                    (z - info->minCellZ) * width + x - info->minCellX][partition];
+                node->surface = surface;
+                node->next = *head;
+                *head = node++;
+            }
+        }
+    }
+    for (i = 0; i < cellCount; i++) {
+        s32 partition;
+        for (partition = 0; partition < NUM_SPATIAL_PARTITIONS; partition++) {
+            s32 sortDir = partition == SPATIAL_PARTITION_WALLS ? 0
+                : partition == SPATIAL_PARTITION_CEILS ? -1 : 1;
+            collision->cells[i][partition] = streamed_sort_nodes(collision->cells[i][partition], sortDir);
+        }
+    }
+    return collision;
+}
+
+/* Publication only: the prepared cells/nodes are immutable from now on. */
+s32 streamed_collision_attach(struct StreamedCollision *collision) {
+    s32 slot;
+    if (collision == NULL || collision->activeSlot >= 0) {
+        return TRUE;
+    }
+    for (slot = 0; slot < DMA_MODEL_COUNT; slot++) {
+        if (sStreamedCollisions[slot] == NULL) {
+            collision->activeSlot = slot;
+            sStreamedCollisions[slot] = collision;
+            gNumStaticSurfaces += collision->info.surfaces;
+            gSurfacesAllocated += collision->info.surfaces;
+            gNumStaticSurfaceNodes += collision->info.nodes;
+            gSurfaceNodesAllocated += collision->info.nodes;
+            gTotalStaticSurfaceData += collision->info.bytes;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* A frame uses one stable set for collision queries and debug vertex counts.
+ * Main-thread simulation continues to see the current published chunks. */
+void streamed_collision_render_begin(void) {
+    s32 slot;
+    for (slot = 0; slot < DMA_MODEL_COUNT; slot++) {
+        sRenderedStreamedCollisions[slot] = sStreamedCollisions[slot];
+    }
+    sStreamedRenderThread = osGetThreadId(NULL);
+}
+
+void streamed_collision_render_end(void) {
+    sStreamedRenderThread = -1;
+}
+
+struct SurfaceNode *streamed_collision_next_cell(u32 *cursor, s32 cellX, s32 cellZ, s32 partition) {
+    struct StreamedCollision *volatile *chunks = sStreamedRenderThread == osGetThreadId(NULL)
+        ? sRenderedStreamedCollisions : sStreamedCollisions;
+    while (*cursor < DMA_MODEL_COUNT) {
+        struct StreamedCollision *collision = chunks[(*cursor)++];
+        if (collision != NULL) {
+            const struct StreamedCollisionInfo *info = &collision->info;
+            if (cellX >= info->minCellX && cellX <= info->maxCellX
+                && cellZ >= info->minCellZ && cellZ <= info->maxCellZ) {
+                s32 width = info->maxCellX - info->minCellX + 1;
+                struct SurfaceNode *node = collision->cells[
+                    (cellZ - info->minCellZ) * width + cellX - info->minCellX][partition];
+                if (node != NULL) {
+                    return node;
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+static s32 streamed_collision_owns(const struct StreamedCollision *collision, const struct Surface *surface) {
+    uintptr_t address = (uintptr_t) surface;
+    return address >= (uintptr_t) collision->surfaces
+        && address < (uintptr_t) (collision->surfaces + collision->info.surfaces);
+}
+
+/* Retired allocations remain valid for the old render snapshot. Clear cached
+ * pointers on removal and once again when that snapshot has finished. */
+static void streamed_collision_forget(const struct StreamedCollision *collision) {
+    s32 i;
+    if (gMarioState != NULL) {
+        if (streamed_collision_owns(collision, gMarioState->floor)) {
+            gMarioState->floor = NULL;
+            gMarioState->floorHeight = FLOOR_LOWER_LIMIT;
+        }
+        if (streamed_collision_owns(collision, gMarioState->ceil)) {
+            gMarioState->ceil = NULL;
+            gMarioState->ceilHeight = CELL_HEIGHT_LIMIT;
+        }
+        if (streamed_collision_owns(collision, gMarioState->wall)) {
+            gMarioState->wall = NULL;
+        }
+    }
+    for (i = 0; i < OBJECT_POOL_CAPACITY; i++) {
+        if (streamed_collision_owns(collision, gObjectPool[i].oFloor)) {
+            gObjectPool[i].oFloor = NULL;
+            gObjectPool[i].oFloorHeight = FLOOR_LOWER_LIMIT;
+        }
+    }
+    if (streamed_collision_owns(collision, sMarioGeometry.currFloor)) {
+        sMarioGeometry.currFloor = NULL;
+        sMarioGeometry.currFloorHeight = FLOOR_LOWER_LIMIT;
+        sMarioGeometry.currFloorType = SURFACE_DEFAULT;
+    }
+    if (streamed_collision_owns(collision, sMarioGeometry.prevFloor)) {
+        sMarioGeometry.prevFloor = NULL;
+        sMarioGeometry.prevFloorHeight = FLOOR_LOWER_LIMIT;
+        sMarioGeometry.prevFloorType = SURFACE_DEFAULT;
+    }
+    if (streamed_collision_owns(collision, sMarioGeometry.currCeil)) {
+        sMarioGeometry.currCeil = NULL;
+        sMarioGeometry.currCeilHeight = CELL_HEIGHT_LIMIT;
+        sMarioGeometry.currCeilType = SURFACE_DEFAULT;
+    }
+    if (streamed_collision_owns(collision, sMarioGeometry.prevCeil)) {
+        sMarioGeometry.prevCeil = NULL;
+        sMarioGeometry.prevCeilHeight = CELL_HEIGHT_LIMIT;
+        sMarioGeometry.prevCeilType = SURFACE_DEFAULT;
+    }
+}
+
+void streamed_collision_detach(struct StreamedCollision *collision) {
+    if (collision == NULL || collision->activeSlot < 0) {
+        return;
+    }
+    sStreamedCollisions[collision->activeSlot] = NULL;
+    collision->activeSlot = -1;
+    /* Simulation must stop using old cached floors immediately. A preempted
+     * renderer may still hold them, so the allocation is retained separately. */
+    streamed_collision_forget(collision);
+    gNumStaticSurfaces -= collision->info.surfaces;
+    gSurfacesAllocated -= collision->info.surfaces;
+    gNumStaticSurfaceNodes -= collision->info.nodes;
+    gSurfaceNodesAllocated -= collision->info.nodes;
+    gTotalStaticSurfaceData -= collision->info.bytes;
+}
+
+void streamed_collision_release(struct StreamedCollision *collision) {
+    if (collision != NULL) {
+        /* Clear any camera caches restored by the old render snapshot. */
+        streamed_collision_forget(collision);
+    }
+}
+
+void streamed_collision_reset(void) {
+    s32 slot;
+    for (slot = 0; slot < DMA_MODEL_COUNT; slot++) {
+        struct StreamedCollision *collision = sStreamedCollisions[slot];
+        streamed_collision_detach(collision);
+    }
+}
+
+/** Load the area terrain's surfaces for a given surface type. */
 static void load_static_surfaces(TerrainData **data, TerrainData *vertexData, s32 surfaceType, UNUSED RoomData **surfaceRooms) {
     s32 i;
     struct Surface *surface;
@@ -466,6 +875,11 @@ void load_area_terrain(s32 index, TerrainData *data, RoomData *surfaceRooms, s16
     s32 terrainLoadType;
     TerrainData *vertexData = NULL;
     u32 surfacePoolData;
+
+    /* Retire the previous area's private chunks before replacing base terrain;
+     * any old render snapshot keeps its worker allocations alive. */
+    dma_model_reset();
+    streamed_collision_reset();
 
     // Initialize the data for this.
     gEnvironmentRegions = NULL;

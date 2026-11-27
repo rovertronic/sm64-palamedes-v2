@@ -2,14 +2,15 @@
 #define TEXT_ENUMS_H
 
 enum {
-    // Hud Strings
-    TEXT_COINS,
-    TEXT_STARS,
-    TEXT_PAUSE,
+    TEXT_ERROR,
 
-    // Debug Strings
-    TEXT_DEBUG_RAM,
-    TEXT_DEBUG_DELETED,
+    // Hud Strings
+    TEXT_PAUSE,
+    TEXT_PROGRESS,
+    TEXT_SETTINGS,
+
+    TEXT_WIDESCREEN,
+    TEXT_LANGUAGE,
 
     // Test Strings
     TEXT_TEST,
@@ -24,6 +25,11 @@ enum {
 
     //Missions
     TEXT_MISSION_TEST,
+
+    TEXT_STAR_GROUP_0,
+
+    // Titles
+    TEXT_TITLE_1,
 
     TEXT_COUNT,
 };

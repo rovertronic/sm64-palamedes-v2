@@ -36,6 +36,9 @@
 #include "src/game/event_dialog.h"
 #include "src/data/event_externs.h"
 #include "neo_shadow.h"
+#include "dma_model_streaming.h"
+#include "ui.h"
+#include "data/text_enums.h"
 
 f32 sDebugRamTrack;
 
@@ -431,7 +434,7 @@ s32 mario_get_floor_class(struct MarioState *m) {
     }
 
     // Crawling allows Mario to not slide on certain steeper surfaces.
-    if (m->action == ACT_CRAWLING && m->floor->normal.y > 0.5f && floorClass == SURFACE_CLASS_DEFAULT) {
+    if (m->action == ACT_CRAWLING && get_surface_normal(m->floor).y > 0.5f && floorClass == SURFACE_CLASS_DEFAULT) {
         floorClass = SURFACE_CLASS_NOT_SLIPPERY;
     }
 
@@ -554,7 +557,7 @@ s32 mario_facing_downhill(struct MarioState *m, s32 turnYaw) {
 u32 mario_floor_is_slippery(struct MarioState *m) {
     f32 normY;
 
-    if (((m->area->terrainType & TERRAIN_MASK) == TERRAIN_SLIDE  && m->floor->normal.y < COS1) || (m->floor->type == SURFACE_SUPER_SLIPPERY)) {
+    if (((m->area->terrainType & TERRAIN_MASK) == TERRAIN_SLIDE  && get_surface_normal(m->floor).y < COS1) || (m->floor->type == SURFACE_SUPER_SLIPPERY)) {
         return TRUE;
     }
 
@@ -565,7 +568,7 @@ u32 mario_floor_is_slippery(struct MarioState *m) {
         case SURFACE_CLASS_NOT_SLIPPERY:  normY = 0.0f;  break;
     }
 
-    return m->floor->normal.y <= normY;
+    return get_surface_normal(m->floor).y <= normY;
 }
 
 /**
@@ -575,7 +578,7 @@ s32 mario_floor_is_slope(struct MarioState *m) {
     f32 normY;
 
     if (((m->area->terrainType & TERRAIN_MASK) == TERRAIN_SLIDE
-        && m->floor->normal.y < COS1) || (m->floor->type == SURFACE_SUPER_SLIPPERY)) {
+        && get_surface_normal(m->floor).y < COS1) || (m->floor->type == SURFACE_SUPER_SLIPPERY)) {
         return TRUE;
     }
 
@@ -586,7 +589,7 @@ s32 mario_floor_is_slope(struct MarioState *m) {
         case SURFACE_CLASS_NOT_SLIPPERY:  normY = COS20; break;
     }
 
-    return m->floor->normal.y <= normY;
+    return get_surface_normal(m->floor).y <= normY;
 }
 
 /**
@@ -615,7 +618,7 @@ s32 mario_floor_is_steep(struct MarioState *m) {
             case SURFACE_CLASS_NOT_SLIPPERY:  normY = COS30; break;
         }
 
-        return m->floor->normal.y <= normY;
+        return get_surface_normal(m->floor).y <= normY;
     }
 
     return FALSE;
@@ -968,7 +971,7 @@ void set_mario_interest(void) {
 u32 set_mario_b_action(struct MarioState *m, u32 defaultState) {
     if (m->objInterest) {
         if (o->oBehParams2ndByte == 0 && (gMarioState->controller->buttonPressed & B_BUTTON)) {
-            event_start_npc(eventTestNPC,m->objInterest);
+            event_start_npc(gEventObjectEventList[m->objInterest->oBehParams2ndByte],m->objInterest);
             return set_mario_action(m,ACT_READING_NPC_DIALOG,0);
         }
         return FALSE;
@@ -1238,8 +1241,9 @@ void debug_print_speed_action_normal(struct MarioState *m) {
     f32 floor_nY;
 
     if (gShowDebugText) {
-        steepness = sqrtf(sqr(m->floor->normal.x) + sqr(m->floor->normal.z));
-        floor_nY = m->floor->normal.y;
+        struct Normal normal = get_surface_normal(m->floor);
+        steepness = sqrtf(sqr(normal.x) + sqr(normal.z));
+        floor_nY = normal.y;
 
         print_text_fmt_int(210, 88, "ANG %d", (atan2s(floor_nY, steepness) * 180.0f) / 32768.0f);
 
@@ -1326,7 +1330,7 @@ void update_mario_geometry_inputs(struct MarioState *m) {
     m->waterLevel = find_water_level(m->pos[0], m->pos[2]);
 
     if (m->floor != NULL) {
-        m->floorYaw = atan2s(m->floor->normal.z, m->floor->normal.x);
+        m->floorYaw = SURFACE_YAW(m->floor);
         m->terrainSoundAddend = mario_get_terrain_sound_addend(m);
 
         if ((m->pos[1] > m->waterLevel - 40) && mario_floor_is_slippery(m)) {
@@ -1752,6 +1756,32 @@ void mario_warp_volume(void) {
     }
 }
 
+u32 sTitleCardSeenFlags = 0;
+uiid sUiidTitleCard = UI_NONE;
+u8 sTitleCardTimer = 0;
+void mario_title_volume(void) {
+    CubicVolume * playerTitleVolume = cubic_volume_check_one(gMarioState->pos, VOLUME_TYPE_TITLE);
+    if (playerTitleVolume && sUiidTitleCard == UI_NONE && (!(sTitleCardSeenFlags & (1 << playerTitleVolume->param))) ) {
+        sUiidTitleCard = ui_create_btn(gUiidScreen, playerTitleVolume->param + TEXT_TITLE_1);
+        ui_set_trans_xy(sUiidTitleCard, 160,20);
+        ui_set_object_color(sUiidTitleCard, 0,0,0, 200);
+        ((uiButtonData *) ui_object_ptr(sUiidTitleCard)->data)->printOrigin = PRINT_ORIGIN_CENTER;
+        
+        ui_set_transition_fade(sUiidTitleCard);
+
+        sTitleCardSeenFlags |= (1 << playerTitleVolume->param);
+        sTitleCardTimer = 200;
+    }
+
+    if (sTitleCardTimer > 0) {
+        sTitleCardTimer--;
+        if (sTitleCardTimer == 0) {
+            ui_trans_begin_remove(sUiidTitleCard);
+            sUiidTitleCard = UI_NONE;
+        }
+    }
+}
+
 /**
  * Main function for executing Mario's behavior. Returns particleFlags.
  */
@@ -1771,6 +1801,7 @@ s32 execute_mario_action(UNUSED struct Object *obj) {
     set_mario_lookat();
     set_mario_interest();
     mario_warp_volume();
+    mario_title_volume();
 
     // Updates once per frame:
     vec3f_get_dist_and_angle(gMarioState->prevPos, gMarioState->pos, &gMarioState->moveSpeed, &gMarioState->movePitch, &gMarioState->moveYaw);

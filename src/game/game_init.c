@@ -32,6 +32,7 @@
 #include "profiling.h"
 #include "emutest.h"
 #include "frame_lerp.h"
+#include "dma_model_streaming.h"
 #include "level_update.h"
 #include "utf8_print.h"
 #include <PR/os_internal_reg.h>
@@ -474,6 +475,7 @@ void display_and_vsync(void) {
         gGoddardVblankCallback();
         gGoddardVblankCallback = NULL;
     }
+    dma_model_frame_submitted();
     exec_display_list(&gGfxPool->spTask);
     osViSwapBuffer((void *) PHYSICAL_TO_VIRTUAL(gPhysicalFramebuffers[sRenderedFramebuffer]));
 
@@ -890,7 +892,9 @@ void thread5_game_loop(UNUSED void *arg) {
             select_gfx_pool();
             init_rcp(CLEAR_ZBUFFER);
 
+            dma_model_collision_render_begin();
             render_game();
+            dma_model_collision_render_end();
 
             end_master_display_list();
             alloc_display_list(0);
@@ -959,7 +963,9 @@ void thread10_graphics_loop(UNUSED void *arg) {
         select_gfx_pool();
         init_rcp(CLEAR_ZBUFFER);
 
+        dma_model_collision_render_begin();
         render_game();
+        dma_model_collision_render_end();
 
         end_master_display_list();
         alloc_display_list(0);

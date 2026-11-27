@@ -152,11 +152,14 @@ typedef struct {
     u8 xDivide1;
     u8 xDivide2;
     u8 sliceType;
+    f32 cornerScale;
 } nineSliceParams;
 
 extern nineSliceParams gNotepadSliceParams;
 extern nineSliceParams gNotepadRipSliceParams;
 extern nineSliceParams gStickySliceParams;
+extern nineSliceParams gDefaultSliceParams;
+extern nineSliceParams gRibbonSliceParams;
 
 void init_slice_render(nineSliceParams * params);
 void render_slice(int x1, int y1, int x2, int y2);

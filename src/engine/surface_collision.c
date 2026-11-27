@@ -11,43 +11,24 @@
 #include "game/puppyprint.h"
 
 void get_surface_normal_oo(f32 normal[4], struct Surface *surf) {
-    f32 nx, ny, nz;
-    f32 mag;
+    surface_normal_to_vec3f(normal, surf);
+    normal[3] = -vec3_dot(normal, surf->vertex1);
+}
 
-    register s32 x1, y1, z1;
-    register s32 x2, y2, z2;
-    register s32 x3, y3, z3;
+s16 get_surface_yaw(const struct Surface *surf) {
+    Vec3f normal;
+    surface_normal_to_vec3f(normal, surf);
+    return atan2s(normal[2], normal[0]);
+}
 
-    x1 = surf->vertex1[0];
-    y1 = surf->vertex1[1];
-    z1 = surf->vertex1[2];
-    x2 = surf->vertex2[0];
-    y2 = surf->vertex2[1];
-    z2 = surf->vertex2[2];
-    x3 = surf->vertex3[0];
-    y3 = surf->vertex3[1];
-    z3 = surf->vertex3[2];
-
-    // (v2 - v1) x (v3 - v2)
-    nx = (y2 - y1) * (z3 - z2) - (z2 - z1) * (y3 - y2);
-    ny = (z2 - z1) * (x3 - x2) - (x2 - x1) * (z3 - z2);
-    nz = (x2 - x1) * (y3 - y2) - (y2 - y1) * (x3 - x2);
-    mag = sqrtf(nx * nx + ny * ny + nz * nz);
-    mag = (f32)(1.0f / mag);
-    nx *= mag;
-    ny *= mag;
-    nz *= mag;
-
-    normal[0] = nx;
-    normal[1] = ny;
-    normal[2] = nz;
-    normal[3] = -(nx * x1 + ny * y1 + nz * z1);
+ALWAYS_INLINE static f32 surface_height_from_normal(s32 x, s32 z, const f32 normal[4]) {
+    return -(x * normal[0] + normal[2] * z + normal[3]) / normal[1];
 }
 
 f32 get_surface_height_at_location(s32 x, s32 z, struct Surface *surf) {
     f32 normal[4];
     get_surface_normal_oo(normal, surf);
-    return -(x * normal[0] + normal[2] * z + normal[3]) / normal[1];
+    return surface_height_from_normal(x, z, normal);
 }
 
 /**************************************************
@@ -183,13 +164,13 @@ static s32 find_wall_collisions_from_list(struct SurfaceNode *surfaceNode, struc
             pos[2] += (d01 *= invDenom);
             margin_radius += 0.01f;
 
-            if ((d00 * surf->normal.x) + (d01 * surf->normal.z) < (corner_threshold * offset)) {
+            if ((d00 * normal[0]) + (d01 * normal[2]) < (corner_threshold * offset)) {
                 continue;
             }
         } else {
             // Update pos
-            pos[0] += surf->normal.x * (radius - offset);
-            pos[2] += surf->normal.z * (radius - offset);
+            pos[0] += normal[0] * (radius - offset);
+            pos[2] += normal[2] * (radius - offset);
         }
 
         // Has collision
@@ -267,6 +248,10 @@ s32 find_wall_collisions(struct WallCollisionData *colData) {
             // Check for surfaces that are a part of level geometry.
             node = gStaticSurfacePartition[cellZ][cellX][SPATIAL_PARTITION_WALLS];
             numCollisions += find_wall_collisions_from_list(node, colData);
+            u32 streamed = 0;
+            while ((node = streamed_collision_next_cell(&streamed, cellX, cellZ, SPATIAL_PARTITION_WALLS)) != NULL) {
+                numCollisions += find_wall_collisions_from_list(node, colData);
+            }
         }
     }
 
@@ -427,6 +412,16 @@ f32 find_ceil(f32 posX, f32 posY, f32 posZ, struct Surface **pceil) {
     surfaceList = gStaticSurfacePartition[cellZ][cellX][SPATIAL_PARTITION_CEILS];
     ceil = find_ceil_from_list(surfaceList, x, y, z, &height);
 
+    u32 streamed = 0;
+    while ((surfaceList = streamed_collision_next_cell(&streamed, cellX, cellZ, SPATIAL_PARTITION_CEILS)) != NULL) {
+        f32 streamedHeight;
+        struct Surface *streamedCeil = find_ceil_from_list(surfaceList, x, y, z, &streamedHeight);
+        if (streamedCeil != NULL && (ceil == NULL || streamedHeight < height)) {
+            ceil = streamedCeil;
+            height = streamedHeight;
+        }
+    }
+
     // Use the lower ceiling.
     if (includeDynamic && height >= dynamicHeight) {
         ceil   = dynamicCeil;
@@ -525,67 +520,61 @@ static struct Surface *find_floor_from_list(struct SurfaceNode *surfaceNode, s32
 }
 
 // Generic triangle bounds func
-ALWAYS_INLINE static s32 check_within_bounds_y_norm(s32 x, s32 z, struct Surface *surf) {
-    if (surf->normal.y >= NORMAL_FLOOR_THRESHOLD) return check_within_floor_triangle_bounds(x, z, surf);
+ALWAYS_INLINE static s32 check_within_bounds_y_norm(s32 x, s32 z, struct Surface *surf, f32 normalY) {
+    if (normalY >= NORMAL_FLOOR_THRESHOLD) return check_within_floor_triangle_bounds(x, z, surf);
     return check_within_ceil_triangle_bounds(x, z, surf, 0);
 }
 
 /**
  * Iterate through the list of water floors and find the first water floor under a given point.
  */
-struct Surface *find_water_floor_from_list(struct SurfaceNode *surfaceNode, s32 x, s32 y, s32 z, f32 *pheight) {
-    register struct Surface *surf;
-    struct Surface *floor = NULL;
-    struct SurfaceNode *topSurfaceNode = surfaceNode;
-    struct SurfaceNode *bottomSurfaceNode = surfaceNode;
-    f32 height = FLOOR_LOWER_LIMIT;
-    f32 curHeight = FLOOR_LOWER_LIMIT;
-    f32 bottomHeight = FLOOR_LOWER_LIMIT;
-    f32 curBottomHeight = FLOOR_LOWER_LIMIT;
-    f32 buffer = FIND_FLOOR_BUFFER;
-
-    // Iterate through the list of water floors until there are no more water floors.
-    // SURFACE_NEW_WATER_BOTTOM
-    while (bottomSurfaceNode != NULL) {
-        surf = bottomSurfaceNode->surface;
-        bottomSurfaceNode = bottomSurfaceNode->next;
-
-        // skip wall angled water
-        if (surf->type != SURFACE_NEW_WATER_BOTTOM || absf(surf->normal.y) < NORMAL_FLOOR_THRESHOLD) continue;
-
-        if (!check_within_bounds_y_norm(x, z, surf)) continue;
-
-        curBottomHeight = get_surface_height_at_location(x, z, surf);
-
-        if (curBottomHeight < y + buffer) {
-            continue;
-        } else {
-            bottomHeight = curBottomHeight;
+/* Water bottoms and tops can belong to different chunks. Resolve bottoms
+ * across all active lists before looking for the highest eligible top. */
+static f32 find_water_bottom_from_list(struct SurfaceNode *node, s32 x, s32 y, s32 z, f32 bottom) {
+    while (node != NULL) {
+        struct Surface *surf = node->surface;
+        f32 normal[4], height;
+        node = node->next;
+        if (surf->type != SURFACE_NEW_WATER_BOTTOM) continue;
+        get_surface_normal_oo(normal, surf);
+        if (absf(normal[1]) < NORMAL_FLOOR_THRESHOLD) continue;
+        if (!check_within_bounds_y_norm(x, z, surf, normal[1])) continue;
+        height = surface_height_from_normal(x, z, normal);
+        if (height >= y + FIND_FLOOR_BUFFER && (bottom == FLOOR_LOWER_LIMIT || height < bottom)) {
+            bottom = height;
         }
     }
+    return bottom;
+}
 
-    // Iterate through the list of water tops until there are no more water tops.
-    // SURFACE_NEW_WATER
-    while (topSurfaceNode != NULL) {
-        surf = topSurfaceNode->surface;
-        topSurfaceNode = topSurfaceNode->next;
-
-        // skip water tops or wall angled water bottoms
-        if (surf->type == SURFACE_NEW_WATER_BOTTOM || absf(surf->normal.y) < NORMAL_FLOOR_THRESHOLD) continue;
-
-        if (!check_within_bounds_y_norm(x, z, surf)) continue;
-
-        curHeight = get_surface_height_at_location(x, z, surf);
-
-        if (bottomHeight != FLOOR_LOWER_LIMIT && curHeight > bottomHeight) continue;
-
-        if (curHeight > height) {
-            height = curHeight;
-            *pheight = curHeight;
+static struct Surface *find_water_top_from_list(struct SurfaceNode *node, s32 x, s32 z,
+                                                f32 bottom, f32 *height) {
+    struct Surface *floor = NULL;
+    while (node != NULL) {
+        struct Surface *surf = node->surface;
+        f32 normal[4], candidate;
+        node = node->next;
+        if (surf->type == SURFACE_NEW_WATER_BOTTOM) continue;
+        get_surface_normal_oo(normal, surf);
+        if (absf(normal[1]) < NORMAL_FLOOR_THRESHOLD) continue;
+        if (!check_within_bounds_y_norm(x, z, surf, normal[1])) continue;
+        candidate = surface_height_from_normal(x, z, normal);
+        if (bottom != FLOOR_LOWER_LIMIT && candidate > bottom) continue;
+        if (candidate > *height) {
+            *height = candidate;
             floor = surf;
         }
     }
+    return floor;
+}
 
+struct Surface *find_water_floor_from_list(struct SurfaceNode *list, s32 x, s32 y, s32 z, f32 *height) {
+    f32 bottom = find_water_bottom_from_list(list, x, y, z, FLOOR_LOWER_LIMIT);
+    f32 candidateHeight = FLOOR_LOWER_LIMIT;
+    struct Surface *floor = find_water_top_from_list(list, x, z, bottom, &candidateHeight);
+    if (floor != NULL) {
+        *height = candidateHeight;
+    }
     return floor;
 }
 
@@ -666,6 +655,14 @@ f32 find_floor(f32 xPos, f32 yPos, f32 zPos, struct Surface **pfloor) {
     surfaceList = gStaticSurfacePartition[cellZ][cellX][SPATIAL_PARTITION_FLOORS];
     floor = find_floor_from_list(surfaceList, x, y, z, &height);
 
+    u32 streamed = 0;
+    while ((surfaceList = streamed_collision_next_cell(&streamed, cellX, cellZ, SPATIAL_PARTITION_FLOORS)) != NULL) {
+        struct Surface *streamedFloor = find_floor_from_list(surfaceList, x, y, z, &height);
+        if (streamedFloor != NULL) {
+            floor = streamedFloor;
+        }
+    }
+
     // Use the higher floor.
     if (includeDynamic && height <= dynamicHeight) {
         floor  = dynamicFloor;
@@ -719,15 +716,23 @@ f32 find_water_floor(s32 xPos, s32 yPos, s32 zPos, struct Surface **pfloor) {
     s32 cellX = GET_CELL_COORD(x);
     s32 cellZ = GET_CELL_COORD(z);
 
-    // Check for surfaces that are a part of level geometry.
-    struct SurfaceNode *surfaceList = gStaticSurfacePartition[cellZ][cellX][SPATIAL_PARTITION_WATER];
-    struct Surface     *floor       = find_water_floor_from_list(surfaceList, x, y, z, &height);
-
-    if (floor == NULL) {
-        height = FLOOR_LOWER_LIMIT;
-    } else {
-        *pfloor = floor;
+    struct SurfaceNode *base = gStaticSurfacePartition[cellZ][cellX][SPATIAL_PARTITION_WATER];
+    struct SurfaceNode *list;
+    struct Surface *floor;
+    u32 streamed = 0;
+    f32 bottom = find_water_bottom_from_list(base, x, y, z, FLOOR_LOWER_LIMIT);
+    while ((list = streamed_collision_next_cell(&streamed, cellX, cellZ, SPATIAL_PARTITION_WATER)) != NULL) {
+        bottom = find_water_bottom_from_list(list, x, y, z, bottom);
     }
+    floor = find_water_top_from_list(base, x, z, bottom, &height);
+    streamed = 0;
+    while ((list = streamed_collision_next_cell(&streamed, cellX, cellZ, SPATIAL_PARTITION_WATER)) != NULL) {
+        struct Surface *candidate = find_water_top_from_list(list, x, z, bottom, &height);
+        if (candidate != NULL) {
+            floor = candidate;
+        }
+    }
+    *pfloor = floor;
 #ifdef VANILLA_DEBUG
     // Increment the debug tracker.
     gNumCalls.floor++;
@@ -903,6 +908,19 @@ void debug_surface_list_info(f32 xPos, f32 zPos) {
 
     list = gDynamicSurfacePartition[cellZ][cellX][SPATIAL_PARTITION_CEILS];
     numCeils += surface_list_length(list);
+
+    u32 streamed = 0;
+    while ((list = streamed_collision_next_cell(&streamed, cellX, cellZ, SPATIAL_PARTITION_FLOORS)) != NULL) {
+        numFloors += surface_list_length(list);
+    }
+    streamed = 0;
+    while ((list = streamed_collision_next_cell(&streamed, cellX, cellZ, SPATIAL_PARTITION_WALLS)) != NULL) {
+        numWalls += surface_list_length(list);
+    }
+    streamed = 0;
+    while ((list = streamed_collision_next_cell(&streamed, cellX, cellZ, SPATIAL_PARTITION_CEILS)) != NULL) {
+        numCeils += surface_list_length(list);
+    }
 
     print_debug_top_down_mapinfo("area   %x", cellZ * NUM_CELLS + cellX);
 

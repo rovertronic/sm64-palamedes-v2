@@ -9,6 +9,8 @@
 #include "src/data/event.inc.c"
 #include "game_init.h"
 #include "object_helpers.h"
+#include "object_list_processor.h"
+#include "audio/external.h"
 
 
 Vec3f gEventCameraPos;
@@ -117,9 +119,9 @@ void event_set_dialog(int callContext) {
 
             u8 first = TRUE;
             if (sUiidDialogTransform != UI_NONE) {
-                ui_object_ptr(sUiidDialogSlice)->ptr = &gNotepadRipSliceParams;
+                ((uiSliceData *) ui_object_ptr(sUiidDialogSlice)->data)->ptr = &gNotepadRipSliceParams;
                 ui_trans_begin_remove(sUiidDialogTransform);
-                ui_trans_ptr(sUiidDialogTransform)->layer = 1;
+                ui_object_ptr(sUiidDialogTransform)->layer = 1;
                 first = FALSE;
             }
 
@@ -127,18 +129,18 @@ void event_set_dialog(int callContext) {
             ui_set_trans_xy(sUiidDialogTransform, 40, 62);
             sUiidDialogSlice = ui_create_slice(sUiidDialogTransform,&gNotepadSliceParams,-10,27,247,-39);
             sUiidDialogText = ui_create_text(sUiidDialogTransform,event_arg_int(0));
-            ui_object_ptr(sUiidDialogText)->x2 = 240;
+            ((uiTextData *) ui_object_ptr(sUiidDialogText)->data)->x2 = 240;
             if (!first) {
                 ui_set_transition_instant(sUiidDialogTransform);
             }
-            ui_trans_ptr(sUiidDialogTransform)->transitionFunction[1] = ui_trans_transition_page_rip_out;
+            ui_object_ptr(sUiidDialogTransform)->transitionFunction[1] = ui_trans_transition_page_rip_out;
             
             for (int i = 0; i < sEventDialogOptionCount; i++) {
                 sUiidDialogOptionTransform[i] = ui_create_transform(gUiidScreen);
                 ui_set_trans_xy(sUiidDialogOptionTransform[i], 300, 200-(i*50));
                 uiid btn = ui_create_btn(sUiidDialogOptionTransform[i], sEventDialogOptionArray[i].textId);
-                ui_object_ptr(btn)->printOrigin = PRINT_ORIGIN_RIGHT;
-                ui_set_trans_color(sUiidDialogOptionTransform[i],stickyNoteColors[i][0],stickyNoteColors[i][1],stickyNoteColors[i][2]);
+                ((uiButtonData *) ui_object_ptr(btn)->data)->printOrigin = PRINT_ORIGIN_RIGHT;
+                ui_set_object_color(sUiidDialogOptionTransform[i],stickyNoteColors[i][0],stickyNoteColors[i][1],stickyNoteColors[i][2],255);
             }
             break;
         case EVENT_CALL_CONTEXT_HALTED:
@@ -147,7 +149,7 @@ void event_set_dialog(int callContext) {
                 sEventHalt = FALSE;
                 if (sEventDialogOptionCount > 0) {
                     // Since the question dialog is skewed, fade out instead
-                    ui_trans_ptr(sUiidDialogTransform)->transitionFunction[1] = ui_trans_transition_fade_out;
+                    ui_object_ptr(sUiidDialogTransform)->transitionFunction[1] = ui_trans_transition_fade_out;
 
                     // Clear options
                     for (int i = 0; i < sEventDialogOptionCount; i++) {
@@ -218,11 +220,12 @@ void event_absolute_cinema(UNUSED int callContext) {
     if (sUiidCinemaTrans[0] == UI_NONE) {
         sUiidCinemaTrans[0] = ui_create_transform(gUiidScreen);
         sUiidCinemaTrans[1] = ui_create_transform(gUiidScreen);
-        ui_set_trans_color(sUiidCinemaTrans[0],0,0,0);
-        ui_set_trans_color(sUiidCinemaTrans[1],0,0,0);
 
-        ui_create_rectangle(sUiidCinemaTrans[0],-142,56,320,0);
-        ui_create_rectangle(sUiidCinemaTrans[1],-142,240,320,240-56);
+        uiid r1 = ui_create_rectangle(sUiidCinemaTrans[0],-142,56,320,0);
+        uiid r2 = ui_create_rectangle(sUiidCinemaTrans[1],-142,240,320,240-56);
+
+        ui_set_object_color(r1,0,0,0,255);
+        ui_set_object_color(r2,0,0,0,255);
 
         Vec3f start = {0,-56,0};
         Vec3f end = {0,0,0};
@@ -238,7 +241,36 @@ void event_absolute_cinema(UNUSED int callContext) {
     gEventHead++;
 }
 
-void event_end(UNUSED int callContext) {
+void event_seq(UNUSED int callContext) {
+    play_music(SEQ_PLAYER_LEVEL, SEQUENCE_ARGS(4, event_arg_int(0) ), 0);
+    gEventHead+=2;
+}
+
+void event_seq_stop(UNUSED int callContext) {
+    stop_background_music(SEQUENCE_ARGS(4, event_arg_int(0) ));
+    gEventHead+=2;
+}
+
+void event_warp(int callContext) {
+    switch(callContext) {
+        case EVENT_CALL_CONTEXT_EXECUTE:
+            sEventHalt = TRUE;
+            event_camera_set_target_pointer(gCamera->pos,gCamera->focus);
+
+            if (sUiidDialogTransform != UI_NONE) {
+                ui_trans_begin_remove(sUiidDialogTransform);
+            }
+
+            level_trigger_warp(gMarioState, WARP_OP_LOOK_UP);
+            sSourceWarpNodeId = event_arg_int(0);
+            break;
+        case EVENT_CALL_CONTEXT_HALTED:
+            gEventHead = NULL;
+            break;
+    }
+}
+
+void event_end(int callContext) {
     switch(callContext) {
         case EVENT_CALL_CONTEXT_EXECUTE:
             sEventHalt = TRUE;
@@ -253,8 +285,10 @@ void event_end(UNUSED int callContext) {
                 if (gMarioState->action == ACT_READING_NPC_DIALOG) {
                     set_mario_action(gMarioState, ACT_IDLE, 0);
                 }
-                disable_time_stop_including_mario();
+                gTimeStopState &= ~(TIME_STOP_ENABLED | TIME_STOP_MARIO_AND_DOORS);
                 gEventHead = NULL;
+
+                ui_hud_create();
             }
             break;
     }
@@ -288,6 +322,8 @@ void event_camera_set(Vec3f pos, Vec3f foc) {
 // Event control functions
 void event_start(EventData * event) {
     if (gEventHead == NULL) {
+        ui_hud_destroy();
+
         sEventHalt = FALSE;
 
         sUiidDialogTransform = UI_NONE;
@@ -306,7 +342,7 @@ void event_start(EventData * event) {
 
         sEventDialogOptionCount = 0;
 
-        enable_time_stop_including_mario();
+        gTimeStopState |= (TIME_STOP_ENABLED | TIME_STOP_MARIO_AND_DOORS);
     }
 }
 
@@ -382,8 +418,8 @@ void event_system_logic_loop(void) {
 
     // Event ui
     if (sEventDialogOptionCount > 0) {
-        ui_trans_ptr(sUiidDialogTransform)->rot[1] =
-        approach_f32_asymptotic(ui_trans_ptr(sUiidDialogTransform)->rot[1],0x4000,.2f);
+        ui_object_ptr(sUiidDialogTransform)->rot[1] =
+        approach_f32_asymptotic(ui_object_ptr(sUiidDialogTransform)->rot[1],0x4000,.2f);
     }
 }
 
